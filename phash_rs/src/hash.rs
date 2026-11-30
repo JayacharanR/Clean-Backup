@@ -133,20 +133,9 @@ impl ImageHash {
         let median = sorted[sorted.len() / 2];
 
         // Generate hash
-        let hash_bits: Vec<bool> = dct[..hash_size * hash_size]
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != 0) // Skip DC
-            .map(|(_, &v)| v > median)
-            .collect();
-
-        // Pad to hash_size * hash_size bits
-        let mut padded = hash_bits;
-        padded.insert(0, false); // DC component placeholder
-        while padded.len() < hash_size * hash_size {
-            padded.push(false);
-        }
-        padded.truncate(hash_size * hash_size);
+        let mut padded = Vec::with_capacity(hash_size * hash_size);
+        padded.push(false); // DC component placeholder
+        padded.extend(coeffs.iter().map(|&v| v > median));
 
         let bits = Self::bools_to_bytes(&padded);
         Self {

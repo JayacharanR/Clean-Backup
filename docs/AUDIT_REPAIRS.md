@@ -36,7 +36,9 @@ Legacy callers now close their journals on return and exceptions, and API Trash
 requests own independent session managers. The read-only classification scan no
 longer opens an unused file-operation journal.
 
-## Current limits and next repairs
+## Limits recorded at the end of the initial repair phase
+
+Later changes to exact matching, visual review, no-replace publication and tree verification are documented in the [current backup commands](../README.md#verified-backup-and-duplicate-review).
 
 - Publication currently requires hard-link support on the destination filesystem.
   Unsupported filesystems fail without replacing a destination or removing a Move

@@ -79,7 +79,7 @@ function PreviewModal({ group, index, onClose, onPrev, onNext }) {
         <div className="modal-meta">
           <div>{item.name}</div>
           <div>{item.width || "?"}x{item.height || "?"} | {item.size_human}</div>
-          {item.is_best ? <span className="best-tag">Best Image</span> : null}
+          {item.is_best ? <span className="best-tag">Highest resolution</span> : null}
         </div>
       </div>
     </div>
@@ -118,7 +118,6 @@ export default function App() {
   const [orgDestination, setOrgDestination] = useState("");
   const [orgOperation, setOrgOperation] = useState("move");
   const [orgCheckDuplicates, setOrgCheckDuplicates] = useState(false);
-  const [orgThreshold, setOrgThreshold] = useState(5);
   const [orgJobId, setOrgJobId] = useState(null);
   const [orgJob, setOrgJob] = useState(null);
   const [orgResult, setOrgResult] = useState(null);
@@ -429,7 +428,6 @@ export default function App() {
       const nextThreshold = data.config?.phash_threshold ?? 5;
       setConfigThreshold(nextThreshold);
       setThreshold(nextThreshold);
-      setOrgThreshold(nextThreshold);
     } catch (err) {
       setError(err.message || "Could not load config");
     }
@@ -453,7 +451,6 @@ export default function App() {
       const nextThreshold = data.config?.phash_threshold ?? configThreshold;
       setConfigThreshold(nextThreshold);
       setThreshold(nextThreshold);
-      setOrgThreshold(nextThreshold);
       setConfigMessage("Saved successfully");
     } catch (err) {
       setError(err.message || "Could not save config");
@@ -681,7 +678,6 @@ export default function App() {
           destination_dir: orgDestination.trim(),
           operation: orgOperation,
           check_duplicates: orgCheckDuplicates,
-          duplicate_threshold: orgThreshold === "" ? 5 : Number(orgThreshold)
         })
       });
       const data = await res.json();
@@ -1130,7 +1126,7 @@ export default function App() {
               <div className="summary-grid">
                 <div><span>Groups</span><strong>{scanSummary.duplicate_groups}</strong></div>
                 <div><span>Duplicates</span><strong>{scanSummary.total_duplicates}</strong></div>
-                <div><span>Recoverable</span><strong>{scanSummary.space_recoverable_human}</strong></div>
+                <div><span>Candidate bytes</span><strong>{scanSummary.space_recoverable_human}</strong></div>
                 <div><span>Scan time</span><strong>{formatSeconds(scanSummary.scan_time_seconds)}</strong></div>
                 <div><span>Core scan</span><strong>{formatSeconds(scanSummary.core_scan_seconds)}</strong></div>
                 <div><span>Payload build</span><strong>{formatSeconds(scanSummary.payload_time_seconds)}</strong></div>
@@ -1206,7 +1202,7 @@ export default function App() {
                         <div className="meta">
                           <div className="name-row">
                             <strong title={image.name}>{image.name}</strong>
-                            {image.is_best ? <span className="best-tag">Best</span> : null}
+                            {image.is_best ? <span className="best-tag">Highest resolution</span> : null}
                           </div>
                           <div className="subtle">{image.width || "?"}x{image.height || "?"} | {image.size_human}</div>
                         </div>
@@ -1263,13 +1259,9 @@ export default function App() {
                 <option value="copy">Copy</option>
               </select>
             </label>
-            <label>
-              Duplicate threshold
-              <input type="number" min="0" max="25" value={orgThreshold} onChange={(e) => setOrgThreshold(e.target.value)} />
-            </label>
             <label className="checkbox-row">
               <input type="checkbox" checked={orgCheckDuplicates} onChange={(e) => setOrgCheckDuplicates(e.target.checked)} />
-              Check perceptual duplicates
+              Skip verified byte-identical copies
             </label>
             <p className="muted">Files with similar names are retained. Naming conflicts receive a unique suffix.</p>
             <button className="primary" type="submit" disabled={Boolean(orgJobId)}>Start Organize Job</button>
@@ -1285,7 +1277,7 @@ export default function App() {
                 <div><span>Errors</span><strong>{orgResult.stats.errors}</strong></div>
                 <div><span>Images</span><strong>{orgResult.stats.images}</strong></div>
                 <div><span>Videos</span><strong>{orgResult.stats.videos}</strong></div>
-                <div><span>Perceptual duplicates</span><strong>{orgResult.stats.perceptual_duplicates}</strong></div>
+                <div><span>Verified identical copies</span><strong>{orgResult.stats.duplicates}</strong></div>
               </div>
             </div>
           ) : null}

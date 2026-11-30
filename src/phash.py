@@ -21,11 +21,14 @@ from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass
 from src.logger import logger
 from src import constants
+from src.exact_duplicates import regular_files
 
 # Try to import the Rust extension
 _USE_RUST = False
 try:
     import phash_rs as _phash
+    if not callable(getattr(_phash, "compute_hash", None)):
+        raise ImportError("Native extension is unavailable")
     _USE_RUST = True
     logger.info("Using Rust-based perceptual hashing (phash_rs)")
 except ImportError:
@@ -74,9 +77,7 @@ def compute_hash(
             return _phash.compute_hash(path, hash_size)
         except Exception as e:
             logger.debug(f"Failed to hash {path}: {e}")
-            return None
-    else:
-        return _python_compute_hash(path, hash_size)
+    return _python_compute_hash(path, hash_size)
 
 
 def hamming_distance(hash1: str, hash2: str) -> int:
@@ -148,8 +149,8 @@ def find_duplicates(
     source_path = Path(source)
     image_paths = []
     
-    for file_path in source_path.rglob('*'):
-        if file_path.is_file() and file_path.suffix.lower() in extensions:
+    for file_path in regular_files(source_path):
+        if file_path.suffix.lower() in extensions:
             image_paths.append(str(file_path.absolute()))
     
     logger.info(f"Found {len(image_paths)} images to scan for duplicates")
@@ -177,23 +178,7 @@ def find_duplicates_from_paths(
     if not image_paths:
         return []
 
-    # Find duplicates
-    if _USE_RUST:
-        try:
-            raw_groups = _phash.find_duplicate_images(image_paths, threshold)
-            return [
-                DuplicateGroup(
-                    paths=g["paths"],
-                    hash=g["hash"],
-                    best=g["best"]
-                )
-                for g in raw_groups
-            ]
-        except Exception as e:
-            logger.error(f"Rust duplicate detection failed: {e}")
-            logger.info("Falling back to Python implementation")
-    
-    return _python_find_duplicates(image_paths, threshold)
+    return group_hashes(compute_hashes_with_resolution(image_paths), threshold)
 
 
 def compute_hashes_batch(
@@ -223,16 +208,6 @@ def compute_hashes_batch(
     return result
 
 
-def _python_resolution(path: str) -> int:
-    try:
-        from PIL import Image
-
-        with Image.open(path) as img:
-            return img.size[0] * img.size[1]
-    except Exception:
-        return 0
-
-
 def compute_hashes_with_resolution(paths: List[str]) -> Dict[str, Tuple[str, int]]:
     """
     Hash images and read their pixel counts, decoding each file once.
@@ -243,16 +218,25 @@ def compute_hashes_with_resolution(paths: List[str]) -> Dict[str, Tuple[str, int
     Returns:
         Dictionary mapping each decodable path to ``(hash, width * height)``
     """
+    result = {}
     if _USE_RUST and hasattr(_phash, "compute_hashes_with_resolution"):
         try:
-            return _phash.compute_hashes_with_resolution(paths)
+            result = _phash.compute_hashes_with_resolution(paths)
         except Exception as e:
-            logger.error(f"Batch hashing failed: {e}")
+            logger.debug(f"Native batch hashing failed: {e}")
+    from PIL import Image
+    from pillow_heif import register_heif_opener
 
-    return {
-        path: (h, _python_resolution(path))
-        for path, h in compute_hashes_batch(paths).items()
-    }
+    missing = [path for path in paths if path not in result]
+    if missing:
+        register_heif_opener()
+    for path in missing:
+        try:
+            with Image.open(path) as image:
+                result[path] = (_python_phash(image.convert("L"), 8), image.width * image.height)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            logger.debug(f"Cannot decode {path}: {exc}")
+    return result
 
 
 def group_hashes(
@@ -307,7 +291,7 @@ def _python_phash(img, hash_size: int) -> str:
     
     # Resize to 32x32 for DCT
     img = img.resize((32, 32), Image.Resampling.LANCZOS)
-    pixels = list(img.getdata())
+    pixels = img.tobytes()  # 32 × 32 grayscale samples in row-major order
     
     # Simple 2D DCT (not optimized, but works)
     dct = _simple_dct_2d(pixels, 32)
@@ -378,20 +362,6 @@ def _python_hamming_distance(hash1: str, hash2: str) -> int:
     return distance
 
 
-def _python_find_duplicates(
-    paths: List[str],
-    threshold: int
-) -> List[DuplicateGroup]:
-    """Pure Python duplicate finder (fallback)."""
-    image_data = []
-    for path in paths:
-        h = _python_compute_hash(path)
-        if h:
-            image_data.append((path, h, _python_resolution(path)))
-
-    return _python_group(image_data, threshold)
-
-
 def _python_group(
     image_data: List[Tuple[str, str, int]],
     threshold: int
@@ -400,47 +370,20 @@ def _python_group(
     if not image_data:
         return []
     
-    # Union-Find for grouping
-    n = len(image_data)
-    parent = list(range(n))
-    
-    def find(i):
-        if parent[i] != i:
-            parent[i] = find(parent[i])
-        return parent[i]
-    
-    def union(i, j):
-        pi, pj = find(i), find(j)
-        if pi != pj:
-            parent[pi] = pj
-    
-    # Compare all pairs
-    for i in range(n):
-        for j in range(i + 1, n):
-            dist = _python_hamming_distance(image_data[i][1], image_data[j][1])
-            if dist <= threshold:
-                union(i, j)
-    
-    # Group by parent
-    groups = {}
-    for i in range(n):
-        root = find(i)
-        if root not in groups:
-            groups[root] = []
-        groups[root].append(i)
-    
-    # Convert to DuplicateGroup
+    ordered = sorted(image_data, key=lambda item: (-item[2], item[0]))
+    assigned = set()
     result = []
-    for indices in groups.values():
-        if len(indices) > 1:  # Only actual duplicates
-            paths_in_group = [image_data[i][0] for i in indices]
-            best_idx = max(indices, key=lambda i: image_data[i][2])
-            result.append(DuplicateGroup(
-                paths=sorted(paths_in_group),
-                hash=image_data[indices[0]][1],
-                best=image_data[best_idx][0]
-            ))
-    
+    for i, (anchor, digest, _) in enumerate(ordered):
+        if anchor in assigned:
+            continue
+        paths = [anchor]
+        for j in range(i + 1, len(ordered)):
+            path, candidate, _ = ordered[j]
+            if path not in assigned and _python_hamming_distance(digest, candidate) <= threshold:
+                assigned.add(path)
+                paths.append(path)
+        if len(paths) > 1:
+            result.append(DuplicateGroup(paths=sorted(paths), hash=digest, best=anchor))
     return result
 
 

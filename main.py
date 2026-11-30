@@ -1,11 +1,10 @@
-from src.organiser import organise_files, print_summary
-from src.duplicate_handler import handle_duplicates, print_duplicate_report
-from src.undo_manager import undo_manager
-from src.compressor import compress_files, print_compression_summary, get_compression_settings
 import sys
-import src.config
+
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in {"-h", "--help", "exact", "similar-media", "backup-tree", "verify-backup"}:
+        from src.backup_tree import run_cli
+        return run_cli(sys.argv[1:])
     if "--web" in sys.argv:
         try:
             from src.web_app import start_web_gui
@@ -14,6 +13,12 @@ def main():
         except Exception as e:
             print(f"Failed to start Web GUI: {e}")
             sys.exit(1)
+
+    from src.organiser import organise_files, print_summary
+    from src.duplicate_handler import handle_duplicates, print_duplicate_report
+    from src.undo_manager import undo_manager
+    from src.compressor import compress_files, print_compression_summary, get_compression_settings
+    import src.config
 
     source = None
     destination = None
@@ -73,7 +78,7 @@ def main():
         if mode == "3":
             print(f"==> Current Sensitivity Threshold (Active): {current_threshold}")
             print("\n--- Duplicate Detection Sensitivity ---")
-            print("1. Exact Matches Only (Safe) -> Threshold: 0 (or 2 for slight compression artifacts)")
+            print("1. Matching visual hashes -> Threshold: 0 (different files can match)")
             print("2. Standard (Default) -> Threshold: 5 to 7 (Catches resized images, format changes)")
             print("3. Aggressive (Loose) -> Threshold: 10+ (Might catch burst photos or very heavy edits)")
             
@@ -98,10 +103,10 @@ def main():
             source = input("Enter folder to scan for duplicates: ").strip()
             if source:
                 print("\nDuplicate handling options:")
-                print("  [R] Report only (no changes)")
-                print("  [M] Move duplicates to folder")
-                print("  [C] Copy duplicates to folder (keeps originals)")
-                print("  [D] Delete duplicates (keeps best)")
+                print("  [R] Report visually similar images")
+                print("  [M] Move byte-identical image copies")
+                print("  [C] Copy byte-identical duplicates (keeps originals)")
+                print("  [D] Delete byte-identical duplicates (keep one)")
                 
                 action_choice = input("Select action (R/M/C/D): ").strip().upper()
                 action_map = {"R": "report", "M": "move", "C": "copy", "D": "delete"}
@@ -150,11 +155,11 @@ def main():
                         operation = 'move'
                 
                 # Ask about duplicate detection
-                check_dups = input("\nCheck for perceptual duplicates before organizing? (y/n): ").strip().lower()
+                check_dups = input("\nSkip byte-identical files already backed up? (y/n): ").strip().lower()
                 check_duplicates = (check_dups == 'y')
                 
                 if check_duplicates:
-                    print(f"  Using Rust perceptual hashing to detect duplicate images (Threshold: {current_threshold})")
+                    print("  Each skipped file must match a destination copy byte-for-byte.")
                 
                 print("  Files with similar names are retained; naming conflicts receive a unique suffix.")
                 stats = organise_files(source, destination, operation, check_duplicates=check_duplicates, duplicate_threshold=current_threshold)

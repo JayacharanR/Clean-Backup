@@ -1,16 +1,17 @@
 """Verified local transfers with atomic, non-replacing publication.
 
-The final name is a hard link to a fully written and verified temporary file.
-Filesystems without hard-link support fail closed; no replacing fallback is used.
+Publication uses a hard link or a platform-supported atomic no-replace rename.
 Locks coordinate Clean_Backup operations, not unrelated editors or filesystem tools.
 """
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 
@@ -47,7 +48,7 @@ def locked_paths(*paths):
                     / f"clean-backup-locks-{getattr(os, 'getuid', lambda: 0)()}"
                 )
                 lock_dir.mkdir(mode=0o700, exist_ok=True)
-                lock_path = lock_dir / hashlib.sha256(name.encode()).hexdigest()
+                lock_path = lock_dir / hashlib.sha256(os.fsencode(name)).hexdigest()
                 fd = os.open(
                     lock_path,
                     os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
@@ -78,28 +79,44 @@ def fsync_directory(path):
         os.close(fd)
 
 
+def durable_mkdir(path):
+    """Persist each newly created directory entry before publishing under it."""
+    path = Path(path)
+    if path.is_dir():
+        return
+    if path == path.parent:
+        raise FileNotFoundError(f"Directory root is unavailable: {path}")
+    durable_mkdir(path.parent)
+    path.mkdir(exist_ok=True)
+    fsync_directory(path.parent)
+
+
 def _revision(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def file_identity(path):
-    """Hash a regular file and refuse symlinks or a revision changed during reading."""
+@contextmanager
+def stable_reader(path):
+    """Read one regular file and check that its pathname still names that revision."""
     path = Path(path)
     fd = os.open(
         path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     )
     with os.fdopen(fd, "rb") as stream:
-        before = os.fstat(stream.fileno())
+        before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode):
             raise FileConflictError(f"Not a regular file: {path}")
+        yield stream, before
+        if _revision(before) != _revision(os.fstat(fd)) or _revision(before) != _revision(path.lstat()):
+            raise FileConflictError(f"File changed while reading: {path}")
+
+
+def file_identity(path):
+    """Hash a regular file and refuse symlinks or a revision changed during reading."""
+    with stable_reader(path) as (stream, info):
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        after = os.fstat(stream.fileno())
-    if _revision(before) != _revision(after) or _revision(after) != _revision(
-        path.lstat()
-    ):
-        raise FileConflictError(f"File changed while reading: {path}")
     return dict(
-        zip(("device", "inode", "size", "mtime_ns", "ctime_ns"), _revision(after)),
+        zip(("device", "inode", "size", "mtime_ns", "ctime_ns"), _revision(info)),
         sha256=digest,
     )
 
@@ -144,8 +161,26 @@ def _temporary_path(target, *, suffix=".partial"):
 
 
 def _publish(temporary, target):
-    # os.link is atomic and refuses all existing targets, including dangling links.
-    os.link(temporary, target, follow_symlinks=False)
+    try:
+        os.link(temporary, target, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS}:
+            raise
+        if sys.platform.startswith("linux"):
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            rename = getattr(libc, "renameat2", None)
+            if rename is None:
+                raise
+            # AT_FDCWD and RENAME_NOREPLACE from linux/fcntl.h and linux/fs.h.
+            if rename(-100, os.fsencode(temporary), -100, os.fsencode(target), 1) != 0:
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code), str(target)) from exc
+        elif os.name == "nt":
+            os.rename(temporary, target)  # Windows refuses an existing destination.
+        else:
+            raise
     fsync_directory(target.parent)
 
 
@@ -163,7 +198,7 @@ def verified_transfer(
     source, target = Path(source).absolute(), Path(target).absolute()
     if source.resolve() == target.resolve():
         raise FileConflictError("Source and destination must differ")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    durable_mkdir(target.parent)
     with locked_paths(source, target):
         original = file_identity(source)
         temporary = _temporary_path(target)
@@ -201,7 +236,7 @@ def verified_transfer(
                     candidate = target.with_name(
                         f"{target.stem}-{original['sha256'][:12]}{tail}{target.suffix}"
                     )
-            temporary.unlink()
+            temporary.unlink(missing_ok=True)
             # Read back once more under the final name before a Move can remove its source.
             output_identity = require_identity(candidate, copied, published=True)
             if operation == "move":
@@ -221,7 +256,7 @@ def staged_output(source, target):
     source, target = Path(source).absolute(), Path(target).absolute()
     if source.resolve() == target.resolve():
         raise FileConflictError("Compression cannot overwrite its source")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    durable_mkdir(target.parent)
     with locked_paths(source, target):
         if os.path.lexists(target):
             raise FileExistsError(f"Output already exists: {target}")

@@ -4,7 +4,6 @@
 
 use crate::hash::{HashAlgorithm, ImageHash};
 use rayon::prelude::*;
-use std::collections::HashMap;
 
 /// Represents a group of duplicate images
 #[derive(Debug, Clone)]
@@ -76,99 +75,37 @@ pub fn group_duplicates(
     images: Vec<ImageInfo>,
     threshold: u32,
 ) -> Result<Vec<DuplicateGroup>, String> {
-    if images.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Union-Find structure for grouping
-    let n = images.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-    let mut rank: Vec<usize> = vec![0; n];
-
-    // Find with path compression
-    fn find(parent: &mut [usize], i: usize) -> usize {
-        if parent[i] != i {
-            parent[i] = find(parent, parent[i]);
+    let mut images = images;
+    images.sort_by(|a, b| b.resolution.cmp(&a.resolution).then(a.path.cmp(&b.path)));
+    let words: Vec<_> = images.iter().map(|im| im.hash.as_u64()).collect();
+    let mut assigned = vec![false; images.len()];
+    let mut groups = Vec::new();
+    for (i, anchor) in images.iter().enumerate() {
+        if assigned[i] {
+            continue;
         }
-        parent[i]
-    }
-
-    // Union by rank
-    fn union(parent: &mut [usize], rank: &mut [usize], i: usize, j: usize) {
-        let pi = find(parent, i);
-        let pj = find(parent, j);
-        if pi != pj {
-            if rank[pi] < rank[pj] {
-                parent[pi] = pj;
-            } else if rank[pi] > rank[pj] {
-                parent[pj] = pi;
-            } else {
-                parent[pj] = pi;
-                rank[pi] += 1;
+        let mut paths = vec![anchor.path.clone()];
+        for j in i + 1..images.len() {
+            if assigned[j] {
+                continue;
+            }
+            let distance = match (words[i], words[j]) {
+                (Some(a), Some(b)) => (a ^ b).count_ones(),
+                _ => anchor.hash.distance(&images[j].hash),
+            };
+            if distance <= threshold {
+                paths.push(images[j].path.clone());
+                assigned[j] = true;
             }
         }
+        paths.sort();
+        groups.push(DuplicateGroup {
+            paths,
+            hash: anchor.hash.to_hex(),
+            best_path: anchor.path.clone(),
+        });
     }
-
-    // Compare all pairs and union similar images. Standard 64-bit hashes are
-    // compared as single words (one XOR + popcount per pair).
-    let words: Option<Vec<u64>> = images.iter().map(|image| image.hash.as_u64()).collect();
-    match words {
-        Some(words) => {
-            for i in 0..n {
-                let word = words[i];
-                for (j, other) in words.iter().enumerate().skip(i + 1) {
-                    if (word ^ other).count_ones() <= threshold {
-                        union(&mut parent, &mut rank, i, j);
-                    }
-                }
-            }
-        }
-        None => {
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    if images[i].hash.distance(&images[j].hash) <= threshold {
-                        union(&mut parent, &mut rank, i, j);
-                    }
-                }
-            }
-        }
-    }
-
-    // Group by parent
-    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..n {
-        let root = find(&mut parent, i);
-        groups.entry(root).or_default().push(i);
-    }
-
-    // Convert to DuplicateGroup
-    let result: Vec<DuplicateGroup> = groups
-        .into_values()
-        .map(|indices| {
-            let mut paths: Vec<String> = indices.iter().map(|&i| images[i].path.clone()).collect();
-
-            // Find best (highest resolution) image
-            let best_idx = indices
-                .iter()
-                .max_by_key(|&&i| images[i].resolution)
-                .copied()
-                .unwrap_or(indices[0]);
-
-            let best_path = images[best_idx].path.clone();
-            let hash = images[indices[0]].hash.to_hex();
-
-            // Sort paths for consistent output
-            paths.sort();
-
-            DuplicateGroup {
-                paths,
-                hash,
-                best_path,
-            }
-        })
-        .collect();
-
-    Ok(result)
+    Ok(groups)
 }
 
 #[cfg(test)]

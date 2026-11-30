@@ -5,13 +5,14 @@ Handles detection and management of duplicate images using perceptual hashing.
 This module is designed to be modular and can be disabled if buggy.
 """
 
-import shutil
 import threading
 import time
 from pathlib import Path
 from typing import Optional, List, Literal, Callable
 from dataclasses import dataclass
 from src import constants
+from src.exact_duplicates import exact_groups, regular_files, same_bytes
+from src.file_operations import FileConflictError, locked_paths, verified_transfer, fsync_directory
 from src.phash import (
     compute_hashes_with_resolution,
     find_duplicates,
@@ -64,9 +65,7 @@ def scan_for_duplicates_with_progress(
     image_paths: List[str] = []
     files_seen = 0
 
-    for file_path in source_path.rglob("*"):
-        if not file_path.is_file():
-            continue
+    for file_path in regular_files(source_path):
 
         files_seen += 1
         if file_path.suffix.lower() in constants.IMAGE_EXTENSIONS:
@@ -230,7 +229,7 @@ def handle_duplicates(
     keep_best: bool = True
 ) -> DuplicateReport:
     """
-    Scan for and handle duplicate images using pHash.
+    Report visual candidates or act on byte-identical image copies.
     
     Args:
         source_dir: Directory to scan for duplicates
@@ -241,7 +240,7 @@ def handle_duplicates(
             - "copy": Copy duplicates to duplicates_dir (keeps originals)
             - "delete": Delete duplicate files (keeps best)
         threshold: Hamming distance threshold
-        keep_best: If True, keep the highest resolution version
+        keep_best: Legacy argument. Automatic actions always preserve a keeper.
     
     Returns:
         DuplicateReport with statistics and details
@@ -251,16 +250,26 @@ def handle_duplicates(
 
 
 def _handle_duplicates(source_dir, duplicates_dir, action, threshold, keep_best, undo_manager):
-    source_path = Path(source_dir)
-    
-    # Find duplicates
-    groups = scan_for_duplicates(source_dir, threshold)
-    
-    # Calculate statistics (one walk; same extension rule as the scanner)
-    total_scanned = sum(
-        1 for p in source_path.rglob('*')
-        if p.suffix.lower() in constants.IMAGE_EXTENSIONS and p.is_file()
-    )
+    if action not in {"report", "copy", "move", "delete"}:
+        raise ValueError("Unknown duplicate action")
+    source_path = Path(source_dir).resolve(strict=True)
+    if not source_path.is_dir():
+        raise ValueError("Source must be a directory")
+    output = Path(duplicates_dir or source_path / "Duplicates").resolve()
+    if action in {"move", "copy"} and (output == source_path or output in source_path.parents):
+        raise ValueError("Duplicate output must be separate from the source")
+
+    if action == "report":
+        groups = scan_for_duplicates(source_dir, threshold)
+        total_scanned = sum(1 for p in regular_files(source_path)
+                            if p.suffix.lower() in constants.IMAGE_EXTENSIONS)
+    else:
+        # Exclude previously quarantined files, including on a repeated run.
+        scan = regular_files(source_path, exclude=output if action in {"move", "copy"} else None)
+        paths = [p for p in scan if p.suffix.lower() in constants.IMAGE_EXTENSIONS]
+        total_scanned = len(paths)
+        groups = [DuplicateGroup(paths=list(map(str, group)), hash=digest, best=str(group[0]))
+                  for digest, group in exact_groups(paths)]
     total_duplicates = sum(len(g.paths) - 1 for g in groups)  # -1 for keeping best
     
     # Calculate recoverable space
@@ -285,49 +294,24 @@ def _handle_duplicates(source_dir, duplicates_dir, action, threshold, keep_best,
     if action == "report":
         return report
     
-    # Handle duplicates
-    if action in ("move", "copy"):
-        if not duplicates_dir:
-            duplicates_dir = str(source_path / "Duplicates")
-        dup_path = Path(duplicates_dir)
-        dup_path.mkdir(parents=True, exist_ok=True)
-        
-        for group in groups:
-            for dup in group.duplicates:
-                try:
-                    target = dup_path / Path(dup).name
-                    # Handle name conflicts
-                    counter = 1
-                    while target.exists():
-                        stem = Path(dup).stem
-                        suffix = Path(dup).suffix
-                        target = dup_path / f"{stem}_{counter}{suffix}"
-                        counter += 1
-                    
-                    if action == "move":
-                        shutil.move(dup, str(target))
-                        logger.info(f"Moved duplicate: {dup} -> {target}")
-                        undo_manager.log_action('move', dup, target)
-                    else:  # copy
-                        shutil.copy2(dup, str(target))
-                        logger.info(f"Copied duplicate: {dup} -> {target}")
-                        undo_manager.log_action('copy', dup, target)
+    for group in groups:
+        keeper = Path(group.best)
+        for duplicate in map(Path, group.duplicates):
+            target = output / duplicate.name
+            try:
+                with locked_paths(keeper, duplicate, target):
+                    if not same_bytes(keeper, duplicate):
+                        raise FileConflictError(f"Duplicate changed since scan: {duplicate}")
+                    if action == "delete":
+                        duplicate.unlink()
+                        fsync_directory(duplicate.parent)
+                    else:
+                        verified_transfer(duplicate, target, action, journal=undo_manager)
                     report.duplicates_moved += 1
-                except Exception as e:
-                    logger.error(f"Error {action}ing {dup}: {e}")
-                    report.errors += 1
-    
-    elif action == "delete":
-        for group in groups:
-            for dup in group.duplicates:
-                try:
-                    Path(dup).unlink()
-                    logger.info(f"Deleted duplicate: {dup}")
-                    report.duplicates_moved += 1
-                except Exception as e:
-                    logger.error(f"Error deleting {dup}: {e}")
-                    report.errors += 1
-    
+            except OSError as exc:
+                logger.error(f"Could not {action} {duplicate}: {exc}")
+                report.errors += 1
+
     return report
 
 
@@ -340,7 +324,7 @@ def print_duplicate_report(report: DuplicateReport):
     print(f"\n📊 Backend: {get_backend()}")
     print(f"   Rust acceleration: {'✅ Yes' if is_rust_available() else '❌ No (using Python fallback)'}")
     
-    print(f"\n📁 Scanned: ~{report.total_scanned:,} images")
+    print(f"\n📁 Scanned: ~{report.total_scanned:,} files")
     print(f"🔄 Duplicate groups: {report.duplicate_groups:,}")
     print(f"📋 Total duplicates: {report.total_duplicates:,}")
     

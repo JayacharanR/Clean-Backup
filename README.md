@@ -99,11 +99,36 @@ flowchart TB
 
 ## Features
 
+### Verified backup and duplicate review
+
+Run these commands with the project's Python environment. The tree backup covers regular files of every type and preserves relative paths, including sidecars and extensionless files.
+
+```bash
+python main.py exact SOURCE
+python main.py backup-tree SOURCE DESTINATION RECEIPT.json --resume-dir STAGING
+python main.py verify-backup DESTINATION RECEIPT.json
+python main.py similar-media video SOURCE --czkawka /path/to/czkawka_cli
+```
+
+- `exact` outputs JSON groups. Size and SHA-256 narrow the search, with a first-block filter for large files. A full byte comparison confirms each match. Hard-linked aliases count once.
+- `backup-tree` copies into a dedicated directory and saves a new source-derived SHA-256 receipt outside both trees. It rechecks the source and destination before issuing the receipt. A retry reuses completed files with identical contents. A conflicting file or an unexpected regular file makes the command exit with an error. Completed copies remain available after a failure. On POSIX, `--resume-dir` enables partial-file recovery. Choose a dedicated sibling directory on the destination filesystem. Rerun the same command after an interruption. Each saved prefix is compared with the source before copying the remaining bytes. A damaged prefix is rebuilt, and only a full SHA-256 match can be published. Without this option, a process killed during a write can leave a hidden staging file inside the backup, which verification reports as unexpected.
+- `verify-backup` reads the destination afresh and checks for missing, changed and unexpected regular files. Keep the receipt on an independent drive so verification also works after disconnecting the source. Verification covers file contents and relative paths. Empty directories, symlinks, special files, permissions and extended attributes are outside its scope. Use a stable source or a filesystem snapshot when applications are actively writing.
+- `similar-media` runs the optional Czkawka CLI in dry-run mode for `image`, `video`, or `music`. Music uses content fingerprints. Video scanning requires FFmpeg and FFprobe. With `czkawka_cli` on PATH, omit the executable option. The built-in image review works independently.
+- The organizer's duplicate option skips an input only after comparing its bytes with a published destination file. Skipped originals stay at the source, including during Move. The interactive duplicate CLI reports visual candidates. Its automatic copy, move and delete actions operate on byte-identical images.
+
+**Comparison on disposable files**
+
+| Tool | Why it helped with the phone backups | Result in Clean_Backup |
+| --- | --- | --- |
+| [jdupes](https://github.com/jbruchon/jdupes) | Its default exact scan confirms matches byte-for-byte, including renamed files. | On 2,048 equal-size files, both scanners returned all 512 planted duplicate pairs with identical membership. |
+| [Czkawka](https://github.com/qarmin/czkawka/blob/master/instructions/FAQ.md) | It offers separate visual and audio matching modes. A similarity score supplies candidates for review. | On a three-image fixture, Czkawka 12.0.2 at its default sensitivity grouped the two identical PNGs. The built-in pHash at distance 10 also found the resized JPEG. The optional Czkawka integration detected the re-encoded video pair and renamed WAV pair. Matching accuracy depends on media and settings. |
+| [rsync](https://download.samba.org/pub/rsync/rsync.1) | It verifies transferred data and supports incremental updates, remote copies and partial-file reuse. | Both local destination trees passed the same 2,048-file SHA-256 receipt. Retrying Clean_Backup copied zero files. Its tree command handles local, additive copies and verifies completed files again. |
+
 ### Perceptual Deduplication
 - **Rust-accelerated pHash**: DCT-based perceptual hashing detects visual duplicates even after resize, recompression, or format conversion — not just byte-identical files.
 - **Parallel hash computation**: Leverages Rayon's work-stealing thread pool in Rust for concurrent image hashing (`par_iter`), with automatic CPU core utilization.
-- **Tunable sensitivity**: Hamming distance threshold from exact-match (0) to aggressive (10+), persisted between sessions.
-- **No name-based guessing**: files such as `photo (1).jpg` or `photo - Copy.jpg` are never dropped because of their names; only content decides, and organization keeps every named variant.
+- **Tunable sensitivity**: Hamming distance threshold from identical visual hashes (0) to a wider similarity search (10+), persisted between sessions.
+- **No name-based guessing**: files such as `photo (1).jpg` or `photo - Copy.jpg` are never dropped because of their names; only content decides, and distinct contents are retained.
 - **Safe review UI**: Grouped duplicate cards with side-by-side comparison, modal full-resolution preview, keyboard navigation, and protected best-image rules.
 
 ### Performance & Parallelization
